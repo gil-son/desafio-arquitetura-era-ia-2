@@ -1,0 +1,29 @@
+name: gate
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepara o .env
+        run: cp .env.example .env
+
+      - name: Sobe o ambiente (production)
+        run: docker compose up -d --build --wait
+
+      - name: Gate (comparação pareada com a baseline)
+        run: python3 -m evals.gate
+
+      - name: Logs dos serviços em caso de falha
+        if: failure()
+        run: docker compose logs --no-color
+
+      - name: Derruba o ambiente
+        if: always()
+        run: docker compose down -v
