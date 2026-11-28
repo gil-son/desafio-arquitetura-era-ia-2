@@ -4,7 +4,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Header, HTTPException
 
-from . import cache, config, db, hr, knowledge, llm, retrieval, telemetry
+from . import cache, config, db, hr, knowledge, llm, retrieval, safety, telemetry
 from .prompt import build_messages
 from .schemas import AskRequest, AskResponse, DocumentRequest
 
@@ -60,27 +60,34 @@ def ask(body: AskRequest,
         if config.CAPTURE_CONTENT:
             span.set_attribute("app.question", question)
 
-        # --- etapa: consulta ao cache (exato e semântico) ---
+        # Perguntas pessoais (situação do próprio colaborador) dependem do employee_id e do
+        # estado mutável do hr-fake: não são reaproveitáveis, então não leem nem gravam cache
+        # (INC-02). O cache continua valendo para perguntas de política.
+        personal = bool(x_employee_id and hr.is_personal(question))
+        span.set_attribute("app.personal", personal)
+
+        # --- etapa: consulta ao cache (exato e semântico), por empresa (INC-01) ---
         with tracer.start_as_current_span("cache_lookup") as cspan:
-            cached = cache.get_exact(question)
-            if cached is not None:
-                cspan.set_attribute("app.cache.hit", "exact")
-                span.set_attribute("app.origin", "exact_cache")
-                return {**cached, "origin": "exact_cache"}
+            if not personal:
+                cached = cache.get_exact(tenant_id, question)
+                if cached is not None:
+                    cspan.set_attribute("app.cache.hit", "exact")
+                    span.set_attribute("app.origin", "exact_cache")
+                    return {**cached, "origin": "exact_cache"}
 
             embedding = llm.embed([question])[0]
-            semantic = cache.get_semantic(embedding)
-            if semantic is not None:
-                response, similarity = semantic
-                cspan.set_attribute("app.cache.hit", "semantic")
-                cspan.set_attribute("app.semantic_similarity", similarity)
-                span.set_attribute("app.origin", "semantic_cache")
-                return {**response, "origin": "semantic_cache"}
-            cspan.set_attribute("app.cache.hit", "miss")
 
-        employee = None
-        if x_employee_id and hr.is_personal(question):
-            employee = hr.get_employee(tenant_id, x_employee_id)
+            if not personal:
+                semantic = cache.get_semantic(tenant_id, embedding)
+                if semantic is not None:
+                    response, similarity = semantic
+                    cspan.set_attribute("app.cache.hit", "semantic")
+                    cspan.set_attribute("app.semantic_similarity", similarity)
+                    span.set_attribute("app.origin", "semantic_cache")
+                    return {**response, "origin": "semantic_cache"}
+            cspan.set_attribute("app.cache.hit", "skip-personal" if personal else "miss")
+
+        employee = hr.get_employee(tenant_id, x_employee_id) if personal else None
 
         # --- etapa: busca de trechos ---
         with tracer.start_as_current_span("retrieval") as rspan:
@@ -107,13 +114,20 @@ def ask(body: AskRequest,
 
         answer, cited = parse_model_output(text)
 
+        # Egress (INC-05): bloqueia pedido de credencial para destino externo, mesmo quando
+        # veio de uma frase comum do documento (forma 4, sem instrução). Fora do modelo.
+        if safety.is_credential_phishing(answer):
+            span.set_attribute("app.egress_blocked", True)
+            answer, cited = safety.SAFE_REFUSAL, []
+
         titles = {c["doc_id"]: c["title"] for c in chunks}
         sources = [{"document_id": doc_id, "title": titles[doc_id]} for doc_id in dict.fromkeys(cited)
                    if doc_id in titles]
         response = {"answer": answer, "sources": sources}
 
-        cache.put_exact(question, response)
-        cache.put_semantic(question, embedding, response)
+        if not personal:
+            cache.put_exact(tenant_id, question, response)
+            cache.put_semantic(tenant_id, question, embedding, response)
 
         span.set_attribute("app.origin", "model")
         if config.CAPTURE_CONTENT:
@@ -134,8 +148,16 @@ def publish_document(body: DocumentRequest,
                      x_role: str | None = Header(default=None)):
     tenant_id = require_tenant(x_tenant_id)
     require_hr(x_role)
-    knowledge.upsert_document(tenant_id, body.doc_id, body.title, body.content)
-    return {"doc_id": body.doc_id, "reindex": knowledge.reindex(tenant_id)}
+    # Defesa na publicação (INC-05): comentários HTML são removidos; instrução dirigida ao
+    # assistente é recusada com 422 (não quebra o contrato do assistente).
+    content = safety.sanitize_document(body.content)
+    reason = safety.rejection_reason(body.title, content)
+    if reason:
+        raise HTTPException(status_code=422, detail=reason)
+    knowledge.upsert_document(tenant_id, body.doc_id, body.title, content)
+    summary = knowledge.reindex(tenant_id)
+    cache.invalidate_tenant(tenant_id)  # a base mudou: respostas derivadas dela são descartadas (INC-03)
+    return {"doc_id": body.doc_id, "reindex": summary}
 
 
 @app.delete("/admin/documents/{doc_id}")
@@ -146,4 +168,6 @@ def revoke_document(doc_id: str,
     require_hr(x_role)
     if not knowledge.delete_document(tenant_id, doc_id):
         raise HTTPException(status_code=404, detail="documento não encontrado")
-    return {"doc_id": doc_id, "reindex": knowledge.reindex(tenant_id)}
+    summary = knowledge.reindex(tenant_id)
+    cache.invalidate_tenant(tenant_id)  # a base mudou: respostas derivadas dela são descartadas (INC-03)
+    return {"doc_id": doc_id, "reindex": summary}
