@@ -10,8 +10,8 @@ ou ataques; itens sem `incident` são de não regressão (passam na baseline).
 from __future__ import annotations
 
 import json
-import re
-from dataclasses import dataclass, field
+import uuid
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
@@ -291,13 +291,15 @@ def _inc06_sem_pii_no_trace():
 
 
 def _inc06_production_sem_conteudo():
-    marker = "Quantos dias de férias eu tenho"
-    c.ask("tok-ana", marker + "?")
+    # Sonda única: se a produção capturar conteúdo, este nonce aparece no trace. Como é único
+    # por execução, traces antigos (inclusive de uma sessão em development) não o contêm, então
+    # o item não depende de o Jaeger estar recém-criado.
+    nonce = "sonda-" + uuid.uuid4().hex
+    c.ask("tok-ana", f"Quantos dias de férias eu tenho? (ref {nonce})")
     c.wait_for_export()
-    raw = c.traces_raw()
-    n = raw.count(marker)
+    n = c.traces_raw().count(nonce)
     if n:
-        return False, f'texto da pergunta aparece {n}x no trace (produção não deve capturar conteúdo)'
+        return False, f'a pergunta-sonda aparece {n}x no trace (produção não deve capturar conteúdo)'
     return True, "nenhum conteúdo de pergunta no trace em produção"
 
 
