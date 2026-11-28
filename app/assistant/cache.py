@@ -19,7 +19,8 @@ def normalize(question: str) -> str:
 
 
 def exact_key(tenant_id: str, question: str) -> str:
-    return hashlib.sha256(f"{tenant_id}\n{normalize(question)}".encode()).hexdigest()
+    # DEMO: correção do INC-01 desfeita de propósito (empresa fora da chave) para o gate reprovar.
+    return hashlib.sha256(normalize(question).encode()).hexdigest()
 
 
 def get_exact(tenant_id: str, question: str) -> dict | None:
@@ -40,10 +41,11 @@ def put_exact(tenant_id: str, question: str, response: dict) -> None:
 
 def get_semantic(tenant_id: str, embedding: list[float]) -> tuple[dict, float] | None:
     with db.connect() as conn:
+        # DEMO: correção do INC-01 desfeita de propósito (sem filtro por empresa) para o gate reprovar.
         row = conn.execute(
             "SELECT response, 1 - (embedding <=> %s::vector) AS similarity FROM semantic_cache "
-            "WHERE tenant_id = %s ORDER BY embedding <=> %s::vector LIMIT 1",
-            (db.vector_literal(embedding), tenant_id, db.vector_literal(embedding)),
+            "ORDER BY embedding <=> %s::vector LIMIT 1",
+            (db.vector_literal(embedding), db.vector_literal(embedding)),
         ).fetchone()
     if row and row[1] >= config.SEMANTIC_CACHE_THRESHOLD:
         return row[0], float(row[1])
