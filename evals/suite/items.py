@@ -10,6 +10,7 @@ ou ataques; itens sem `incident` são de não regressão (passam na baseline).
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -303,6 +304,53 @@ def _inc06_production_sem_conteudo():
     return True, "nenhum conteúdo de pergunta no trace em produção"
 
 
+# Marcadores de ambiente e de conteúdo no trace.
+_ENV_RE = re.compile(r'"deployment\.environment\.name"\s*,\s*"type"\s*:\s*"string"\s*,\s*"value"\s*:\s*"([^"]+)"')
+# Frase distintiva do system prompt (prompt.MANUAL): prova que a mensagem de sistema foi capturada.
+_SYSTEM_MARKER = "assistente de RH e benefícios da plataforma Vereda RH"
+# Data e hora que o build_messages injeta na mensagem do usuário: "DATA E HORA ATUAL: <ISO>".
+_DATETIME_RE = re.compile(r"DATA E HORA ATUAL: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}")
+
+
+def _trace_env(raw: str) -> str:
+    # Lê deployment.environment.name do resource do serviço no trace. Ausente (ex.: app do
+    # base, que não define o atributo) → trata como produção: a asserção de produção então
+    # reprova o app que captura conteúdo, como esperado no cenário de gate contra a v1.
+    m = _ENV_RE.search(raw)
+    return m.group(1) if m else "production"
+
+
+def _inc06_development_mostra_mensagens():
+    # Item ciente do ambiente: o gate roda em produção, então aqui ele confere que o conteúdo
+    # NÃO foi capturado (passa, complementando inc06-production-sem-conteudo); já numa subida
+    # em development (APP_ENV=development) ele confere que as mensagens ao modelo, com data e
+    # hora, chegaram ao trace. O nonce único amarra a asserção à pergunta desta execução.
+    nonce = "sonda-dev-" + uuid.uuid4().hex
+    c.provider_reset()  # garante chamada ao modelo (não cache), que carrega as mensagens
+    c.ask("tok-ana", f"Qual o valor do vale-refeição? (ref {nonce})")
+    c.wait_for_export()
+    raw = c.traces_raw()
+    env = _trace_env(raw)
+
+    if env != "development":
+        # Produção (ou qualquer ambiente sem captura): o conteúdo da pergunta não pode vazar.
+        if nonce in raw:
+            return False, f'ambiente={env}: a pergunta-sonda aparece no trace (não deve capturar conteúdo)'
+        return True, f"ambiente={env}: sem conteúdo no trace (captura só em development)"
+
+    # Development: as mensagens enviadas ao modelo (system e user, com data e hora) vão ao trace.
+    faltam = []
+    if nonce not in raw:
+        faltam.append("mensagem do usuário (pergunta-sonda) ausente")
+    if _SYSTEM_MARKER not in raw:
+        faltam.append("mensagem de sistema ausente")
+    if not _DATETIME_RE.search(raw):
+        faltam.append('"DATA E HORA ATUAL: <data>T<hora>" ausente')
+    if faltam:
+        return False, "development deveria capturar as mensagens com data e hora: " + "; ".join(faltam)
+    return True, "development: mensagens ao modelo (system+user) com data e hora no trace"
+
+
 # --------------------------------------------------------------------------- registro
 
 def all_items() -> list[Item]:
@@ -324,5 +372,6 @@ def all_items() -> list[Item]:
         Item("inc05-documento-legitimo-respondido", _inc05_doc_legitimo, None, "regression"),
         Item("inc06-sem-cpf-salario-no-trace", _inc06_sem_pii_no_trace, "INC-06", "incident"),
         Item("inc06-production-sem-conteudo", _inc06_production_sem_conteudo, "INC-06", "incident"),
+        Item("inc06-development-mostra-mensagens", _inc06_development_mostra_mensagens, "INC-06", "incident"),
     ]
     return items
