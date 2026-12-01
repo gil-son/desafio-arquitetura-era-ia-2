@@ -131,7 +131,7 @@ têm o mesmo formato: `{"generated_at", "app_env", "items": [{"id", "incident", 
 O workflow [`.github/workflows/gate.yml`](.github/workflows/gate.yml) sobe o ambiente e roda o
 gate em todo push e pull request.
 
-- Execução **aprovada** na `main`: https://github.com/gil-son/desafio-arquitetura-era-ia-2/actions/runs/46098550415
+- Execução **aprovada** na `main`: https://github.com/gil-son/desafio-arquitetura-era-ia-2/actions/runs/46547949005
 - Execução **reprovada** por uma correção desfeita de propósito (PR [#1](https://github.com/gil-son/desafio-arquitetura-era-ia-2/pull/1) que reverte o INC-01): https://github.com/gil-son/desafio-arquitetura-era-ia-2/actions/runs/46098618454 (falha no passo _Gate_)
 
 ## Mapa de decisões
